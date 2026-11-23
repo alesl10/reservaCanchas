@@ -84,7 +84,8 @@ export function Footer() {
           </p>
           <p className="text-slate-500 text-xs">
             Desarrollado por{" "}
-            <span className="text-emerald-500">Luciano Salazar</span>
+            <span className="text-emerald-500">Luciano Salazar</span> y{" "}
+            <span className="text-emerald-500">Alexis Lopez</span>
           </p>
         </div>
       </div>

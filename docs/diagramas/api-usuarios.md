@@ -6,7 +6,7 @@ Microservicio de **autenticación (JWT)** y **gestión de clientes**.
 - Dependencia saliente: `api-turnos` (derivar estadísticas del cliente y validar reservas antes de borrar).
 - Variables de entorno: `PORT`, `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRES_IN`, `TURNOS_URL`, `INTERNAL_SECRET`.
 - Seguridad: `InternalAuthGuard` global → **403** si la request no trae `x-internal-secret` (no pasó
-  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check de Render → `{ status: 'ok' }`).
+  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check → `{ status: 'ok' }`).
 
 ## Entidades
 

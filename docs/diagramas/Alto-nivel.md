@@ -5,7 +5,7 @@
 
 ```mermaid
 flowchart TB
-    FE["Cliente HTTP / Frontend"]
+    FE["Frontend ppp3-canchas<br/>(React/Vite, PWA)"]
 
     subgraph GW_BOX["Gateway :3000"]
         GW["NestJS<br/>AuthMiddleware (JWT) + Proxy"]
@@ -13,17 +13,24 @@ flowchart TB
 
     subgraph MS["Microservicios"]
         U["api-usuarios :3001"]
-        C["api-canchas :3002"]
-        T["api-turnos :3003"]
+        C["api-canchas :3002<br/>+ chatbot IA"]
+        T["api-turnos :3003<br/>+ insights IA"]
         P["api-pagos :3004"]
+        N["api-notificaciones :3005<br/>(sin BD, sin ruta en el gateway)"]
     end
 
-    DB[("PostgreSQL :5432<br/>canchas_db (Supabase en prod)")]
+    DB[("PostgreSQL :5432<br/>canchas_db (contenedor propio)")]
+
+    subgraph EXT["Servicios externos"]
+        GEM["Google Gemini<br/>(REST API)"]
+        OSM["Nominatim<br/>(OpenStreetMap)"]
+        SMTP["Servidor SMTP<br/>(Gmail / Brevo / Mailpit)"]
+    end
 
     FE -->|"HTTP + Bearer JWT"| GW
     GW -->|"/auth, /clientes"| U
-    GW -->|"/canchas"| C
-    GW -->|"/reservas, /disponibilidad"| T
+    GW -->|"/canchas, /canchas/chat"| C
+    GW -->|"/reservas, /disponibilidad,<br/>/reservas/insights"| T
     GW -->|"/pagos"| P
 
     U --> DB
@@ -34,13 +41,44 @@ flowchart TB
     T -.->|"GET /clientes/:id<br/>GET /clientes/:id/descuento"| U
     T -.->|"GET /canchas/:id"| C
     U -.->|"GET /reservas?clienteId="| T
-    C -.->|"GET /reservas?canchaId=&desde="| T
+    C -.->|"GET /reservas?canchaId=&desde=<br/>GET /disponibilidad (chatbot)"| T
     P -.->|"GET /reservas/:id<br/>PATCH /reservas/:id"| T
+    T -.->|"POST /notificaciones/reservas<br/>(fire-and-forget)"| N
+
+    C ==>|"function calling"| GEM
+    C ==>|"geocodificar lugar"| OSM
+    T ==>|"resumen de tendencias"| GEM
+    N ==>|"nodemailer"| SMTP
 ```
 
 - **Flechas sólidas:** ruteo del gateway (síncrono, request del cliente).
 - **Flechas punteadas:** comunicación interna entre microservicios (HTTP directo, **sin** pasar por
   el gateway).
+- **Flechas gruesas:** llamadas a servicios externos. Todas son **opcionales y tolerantes a
+  fallas**: sin `GEMINI_API_KEY` (o si Gemini falla o da timeout) los endpoints responden igual con
+  `generadoConIa: false`; si Nominatim no responde, el chatbot le pide al usuario un barrio; si el
+  SMTP falla, la reserva igual se guarda y el error solo se loguea.
+
+## Funcionalidades con IA (Google Gemini)
+
+| Endpoint | Servicio | Uso de Gemini | Sin Gemini |
+|----------|----------|---------------|------------|
+| `POST /canchas/chat` | api-canchas | *Function calling*: el modelo elige herramientas (`buscar_canchas`, `ver_disponibilidad`, `ubicar_lugar`, `proponer_reserva`, `rechazar_fuera_de_alcance`) que el backend ejecuta contra la BD y api-turnos | Parseo por palabras clave; lista canchas pero no permite reservar |
+| `GET /reservas/insights` | api-turnos | Redacta un resumen de 2–3 oraciones a partir de los números calculados con SQL | Devuelve los mismos números sin `resumen` |
+
+Cada servicio tiene su propio `GeminiService` (REST API con `fetch` nativo, sin SDK). Modelo por
+defecto `gemini-flash-lite-latest` (variable `GEMINI_MODEL`). Principio de diseño: **la IA
+interpreta y redacta, pero los datos salen siempre del sistema** — el modelo no inventa canchas,
+precios ni horarios, y **no puede crear reservas**: solo propone una `accionPendiente` que el
+usuario confirma con un botón y que el backend revalida en `POST /reservas`. Diagramas de
+secuencia en [`api-canchas.md`](./api-canchas.md#post-canchaschat--chatbot-con-ia) y
+[`api-turnos.md`](./api-turnos.md#get-reservasinsights--tendencias-con-ia-solo-admin).
+
+## Notificaciones por mail
+
+api-turnos avisa a [api-notificaciones](./api-notificaciones.md) cuando una reserva se **crea** o
+pasa a **confirmada** / **cancelada**. El aviso es *fire-and-forget*: nunca demora ni hace fallar la
+operación sobre la reserva.
 
 ## Gateway — ruteo y seguridad
 
@@ -56,7 +94,11 @@ El `ProxyController` (`@All('*')`) reenvía cada request al microservicio según
 `AuthMiddleware` se ejecuta **antes** del proxy:
 
 - **Rutas públicas** (sin token): `POST /auth/login`, `POST /auth/registro`, `GET /canchas`
-  (catálogo público para que la home liste canchas sin estar logueado).
+  (catálogo público para que la home liste canchas sin estar logueado), `GET /disponibilidad`
+  (horarios ocupados, visibles antes de loguearse) y `POST /canchas/chat` (chatbot del home).
+- En las rutas públicas el token es **opcional**: si viene y verifica, se inyecta la identidad (el
+  chatbot la usa para saber si puede proponer una reserva); si está vencido, la request sigue como
+  anónima en lugar de devolver 401.
 - Resto: exige header `Authorization: Bearer <jwt>`, valida con `JWT_SECRET` e inyecta
   `x-user-id`, `x-user-email`, `x-user-rol` y `x-cliente-id` en la request reenviada. El
   `x-cliente-id` sale del token verificado y **sobreescribe** cualquier valor entrante, de modo
@@ -69,7 +111,7 @@ El `ProxyController` (`@All('*')`) reenvía cada request al microservicio según
 > del microservicio salteándose el gateway (y su validación de JWT). El gateway borra cualquier
 > `x-internal-secret` entrante del cliente antes de inyectar el suyo, igual que con `x-cliente-id`.
 > Las llamadas internas entre microservicios también lo mandan. **Exentos del guard:** el preflight
-> `OPTIONS` (CORS) y `GET /health` (health check de Render, que pega directo al microservicio).
+> `OPTIONS` (CORS) y `GET /health` (health check, que pega directo al microservicio).
 
 > **Scope por dueño:** api-turnos usa `x-user-rol` + `x-cliente-id` para que un cliente solo vea y
 > opere **sus** reservas. En `GET /reservas` fuerza el filtro `clienteId` con el del token (ignora
@@ -127,7 +169,7 @@ En el **gateway**: microservicio caído → **502**; token ausente/inválido →
 
 ## Modelo de datos (alto nivel)
 
-Una sola base PostgreSQL (`canchas_db`) compartida (Supabase en producción); cada microservicio es **dueño** de sus tablas.
+Una sola base PostgreSQL (`canchas_db`) compartida (contenedor `postgres` propio del compose, también en el VPS de producción); cada microservicio es **dueño** de sus tablas.
 No hay FK entre tablas de distintos servicios (acoplamiento débil); las relaciones cross-service se
 resuelven por HTTP.
 
@@ -162,6 +204,10 @@ classDiagram
         +int capacidad
         +decimal precio_por_hora
         +text descripcion
+        +string zona
+        +string email_contacto
+        +decimal latitud
+        +decimal longitud
         +enum estado
     }
     class reservas {

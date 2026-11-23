@@ -6,7 +6,7 @@ Microservicio de **pagos** de las reservas. Es el **dueño exclusivo** del recur
 - Dependencia saliente: `api-turnos` (verificar la reserva y confirmarla tras el pago).
 - Variables de entorno: `PORT`, `DATABASE_URL`, `TURNOS_URL`, `INTERNAL_SECRET`.
 - Seguridad: `InternalAuthGuard` global → **403** si la request no trae `x-internal-secret` (no pasó
-  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check de Render → `{ status: 'ok' }`).
+  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check → `{ status: 'ok' }`).
 
 ## Entidad
 

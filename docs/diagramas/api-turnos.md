@@ -4,13 +4,17 @@ Microservicio de **reservas** y **disponibilidad horaria**. Concentra la lógica
 antes vivía en triggers de BD.
 
 - Base de datos: tabla `reservas` + lectura de `configuraciones`.
-- Dependencias salientes: `api-usuarios` (validar cliente, descuento) y `api-canchas` (precio).
+- Dependencias salientes: `api-usuarios` (validar cliente, descuento), `api-canchas` (precio,
+  nombres de canchas para los insights) y `api-notificaciones` (avisos por mail, *fire-and-forget*).
+- Servicio externo (opcional): **Google Gemini**, para el resumen en texto de `GET /reservas/insights`.
 - Consumido internamente por: `api-usuarios` (estadísticas + validar reservas al borrar cliente),
-  `api-canchas` (reservas activas al inactivar/borrar cancha) y `api-pagos` (verificar/confirmar).
-- Variables de entorno: `PORT`, `DATABASE_URL`, `USUARIOS_URL`, `CANCHAS_URL`,
-  `SENA_PORCENTAJE_DEFAULT`, `HORAS_ANTICIPACION_MIN`, `DURACION_MAXIMA_HORAS`, `INTERNAL_SECRET`.
+  `api-canchas` (reservas activas al inactivar/borrar cancha, y `GET /disponibilidad` desde el
+  chatbot) y `api-pagos` (verificar/confirmar).
+- Variables de entorno: `PORT`, `DATABASE_URL`, `USUARIOS_URL`, `CANCHAS_URL`, `NOTIFICACIONES_URL`
+  (vacía = sin mails), `SENA_PORCENTAJE_DEFAULT`, `HORAS_ANTICIPACION_MIN`, `DURACION_MAXIMA_HORAS`,
+  `INTERNAL_SECRET`, `GEMINI_API_KEY`, `GEMINI_MODEL`.
 - Seguridad: `InternalAuthGuard` global → **403** si la request no trae `x-internal-secret` (no pasó
-  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check de Render → `{ status: 'ok' }`).
+  por el gateway). Exentos: `OPTIONS` y `GET /health` (health check → `{ status: 'ok' }`).
 
 ## Entidad
 
@@ -62,7 +66,8 @@ stateDiagram-v2
 | POST | `/reservas` | 201 | Crear reserva |
 | PATCH | `/reservas/:id` | 200 | Cambiar estado |
 | DELETE | `/reservas/:id` | 204 | Eliminar reserva |
-| GET | `/disponibilidad` | 200 | Horarios ocupados de una cancha en una fecha |
+| GET | `/disponibilidad` | 200 | Horarios ocupados de una cancha en una fecha (pública) |
+| GET | `/reservas/insights?semanas=` | 200 | Tendencia semanal de reservas + resumen con IA (solo `admin`) |
 
 ---
 
@@ -127,6 +132,7 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant U as api-usuarios
     participant C as api-canchas
+    participant N as api-notificaciones
 
     Cliente->>GW: POST /reservas (CreateReservaDto)
     GW->>R: create(dto)
@@ -165,7 +171,14 @@ sequenceDiagram
     S->>S: precioTotal = precio×horas×(1-desc)<br/>senaRequerida = precioTotal×seña%
     S->>DB: INSERT reserva (estado=pendiente)
     S-->>Cliente: 201 reserva
+    opt NOTIFICACIONES_URL configurada (fire-and-forget, no se espera)
+        S-)N: POST /notificaciones/reservas {evento: creada, ...}
+    end
 ```
+
+> El aviso por mail se dispara **después** de responder y sin esperar el resultado: si
+> api-notificaciones o el SMTP fallan, la reserva ya quedó creada y el error solo se loguea. Ver
+> [`api-notificaciones.md`](./api-notificaciones.md).
 
 ### `PATCH /reservas/:id`  (cambio de estado)
 
@@ -176,6 +189,7 @@ sequenceDiagram
     participant R as ReservasController
     participant S as ReservasService
     participant DB as PostgreSQL
+    participant N as api-notificaciones
 
     Cliente->>GW: PATCH /reservas/:id {estado, razonCancelacion?}
     GW->>R: updateEstado(id, dto, x-user-rol, x-cliente-id)
@@ -191,6 +205,9 @@ sequenceDiagram
         end
         Note over S: no_show / completada NO sincronizan al cliente<br/>(se derivan en GET /clientes/:id/estadisticas)
         S->>DB: UPDATE reserva SET estado
+        opt el estado cambió y es confirmada o cancelada
+            S-)N: POST /notificaciones/reservas {evento: confirmada | cancelada, ...}
+        end
         S-->>Cliente: 200 reserva actualizada
     end
 ```
@@ -237,4 +254,51 @@ sequenceDiagram
     D->>S: getDisponibilidad(canchaId, fecha)
     S->>DB: SELECT reservas (pendiente/confirmada) WHERE cancha+fecha
     S-->>Cliente: 200 {canchaId, fecha, ocupados[]}
+```
+
+---
+
+### `GET /reservas/insights`  (tendencias con IA, solo admin)
+
+Para el dashboard del administrador. Query: `semanas` (entero 2–12, default 6, incluye la semana
+actual). Responde **403** si `x-user-rol` ≠ `admin`. Se declara antes de `GET /reservas/:id` para que
+`insights` no se interprete como un id.
+
+Respuesta:
+`{ porSemana[{semana, cantidad}], porCancha[{canchaId, nombre, actual, anterior}], totalActual,
+totalAnterior, variacionPorcentual, resumen | null, generadoConIa }`.
+
+Los números se calculan **siempre con SQL** (reservas no canceladas, semanas de lunes a domingo); a
+Gemini solo se le pide que los **redacte** en 2–3 oraciones, con la instrucción de no inventar
+datos. Si Gemini no está configurado, falla o tarda más de 12 s, `resumen` queda `null` y
+`generadoConIa: false`.
+
+```mermaid
+sequenceDiagram
+    actor Admin
+    participant GW as Gateway
+    participant R as ReservasController
+    participant S as ReservasService
+    participant DB as PostgreSQL
+    participant C as api-canchas
+    participant G as Gemini
+
+    Admin->>GW: GET /reservas/insights?semanas=6
+    GW->>R: getInsights(query, x-user-rol)
+    alt rol != admin
+        R-->>Admin: 403 Forbidden
+    else admin
+        R->>S: getInsights(semanas)
+        S->>DB: COUNT reservas por semana (date_trunc week, estado != cancelada)
+        S->>DB: COUNT por cancha: semana actual vs. anterior
+        S->>C: GET /canchas (nombres; si falla usa "Cancha N")
+        S->>S: totales + variacionPorcentual
+        S->>G: generateContent(prompt con los números)
+        alt Gemini responde
+            G-->>S: resumen (2–3 oraciones)
+            S-->>Admin: 200 {porSemana, porCancha, totales, resumen, generadoConIa: true}
+        else sin key / error / timeout
+            S-->>Admin: 200 {porSemana, porCancha, totales, resumen: null, generadoConIa: false}
+        end
+    end
 ```
